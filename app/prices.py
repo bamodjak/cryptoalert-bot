@@ -7,9 +7,9 @@ import time
 from dataclasses import dataclass
 
 import aiohttp
-from redis.asyncio import Redis
 
 from . import metrics
+from .cache import MemoryCache
 from .config import settings
 from .assets import CORE_ASSETS
 
@@ -27,7 +27,7 @@ class PriceError(Exception):
 
 
 def _cached_price(value: object) -> float | None:
-    """Accept only finite, positive cached quotes; ignore corrupt Redis values."""
+    """Accept only finite, positive cached quotes; ignore corrupt cached values."""
     if value is None:
         return None
     try:
@@ -88,8 +88,11 @@ class Coin:
 
 
 class PriceService:
-    def __init__(self, redis: Redis, http: aiohttp.ClientSession):
-        self.redis = redis
+    def __init__(self, redis: object, http: aiohttp.ClientSession):
+        # Ephemeral price/market caches live in-process: Redis commands are
+        # quota-metered and this host runs a single instance. The redis
+        # argument is kept for call-site compatibility and is not used.
+        self.cache = MemoryCache()
         self.http = http
         self.base = "https://api.coingecko.com/api/v3"
         self.headers = {"accept": "application/json"}
@@ -104,7 +107,7 @@ class PriceService:
                     if r.status == 429:
                         # Open a short circuit and fail over immediately; long sleeps
                         # here made a button tap wait up to 35 seconds.
-                        await self.redis.set("cg:rate_limited", "1", ex=30)
+                        await self.cache.set("cg:rate_limited", "1", ex=30)
                         metrics.PRICE_ERRORS.inc()
                         raise PriceError(f"CoinGecko rate-limited {path}")
                     r.raise_for_status()
@@ -126,7 +129,7 @@ class PriceService:
             cid, name = KNOWN[s]
             return Coin(cid, s, name)
         key = f"cg:sym:{s}"
-        cached = await self.redis.get(key)
+        cached = await self.cache.get(key)
         if cached is not None:
             if cached == "":
                 return None
@@ -141,13 +144,13 @@ class PriceService:
             except (TypeError, ValueError):
                 pass
             log.warning("discarding malformed cached coin lookup for %s", s)
-            await self.redis.delete(key)
+            await self.cache.delete(key)
         data = await self._get("/search", {"query": s})
         for c in data.get("coins", []):  # already sorted by market-cap rank
             if c.get("symbol", "").lower() == s:
-                await self.redis.set(key, json.dumps([c["id"], c["name"]]), ex=86400)
+                await self.cache.set(key, json.dumps([c["id"], c["name"]]), ex=86400)
                 return Coin(c["id"], s, c["name"])
-        await self.redis.set(key, "", ex=3600)
+        await self.cache.set(key, "", ex=3600)
         return None
 
 
@@ -174,7 +177,7 @@ class PriceService:
         ids = sorted(set(ids))
         if not ids:
             return {}
-        cached = await self.redis.mget([f"cg:px:{i}" for i in ids])
+        cached = await self.cache.mget([f"cg:px:{i}" for i in ids])
         out = {}
         for coin_id, raw_value in zip(ids, cached):
             price = _cached_price(raw_value)
@@ -188,13 +191,13 @@ class PriceService:
         # after fresh-cache misses and is refreshed whenever a new quote arrives.
         stale = {}
         if allow_stale:
-            stale_values = await self.redis.mget([f"cg:px:stale:{i}" for i in missing])
+            stale_values = await self.cache.mget([f"cg:px:stale:{i}" for i in missing])
             for coin_id, raw_value in zip(missing, stale_values):
                 price = _cached_price(raw_value)
                 if price is not None:
                     stale[coin_id] = price
         try:
-            rate_limited = bool(await self.redis.exists("cg:rate_limited"))
+            rate_limited = bool(await self.cache.exists("cg:rate_limited"))
         except Exception:
             rate_limited = False
 
@@ -237,7 +240,7 @@ class PriceService:
                 if allow_stale and cid in stale:
                     data[cid] = {"usd": stale[cid]}
 
-        pipe = self.redis.pipeline()
+        pipe = self.cache.pipeline()
         for cid, value in data.items():
             if "usd" not in value:
                 continue
@@ -275,7 +278,7 @@ class PriceService:
     async def _paprika_tickers(self) -> list[dict] | None:
         """Return a shared, short-lived CoinPaprika ticker snapshot."""
         cache_key = "paprika:tickers:usd"
-        cached = await self.redis.get(cache_key)
+        cached = await self.cache.get(cache_key)
         if cached is not None:
             try:
                 rows = json.loads(cached)
@@ -287,14 +290,14 @@ class PriceService:
 
         rows = await self._paprika_json("/tickers", {"quotes": "USD"})
         if isinstance(rows, list):
-            await self.redis.set(cache_key, json.dumps(rows, separators=(",", ":")), ex=60)
+            await self.cache.set(cache_key, json.dumps(rows, separators=(",", ":")), ex=60)
             return rows
         return None
 
     async def market_overview(self) -> dict:
         """Return global metrics from CoinGecko, falling back to CoinPaprika and bounded stale data."""
         cache_key, stale_key = "cg:global", "cg:global:stale"
-        cached = await self.redis.get(cache_key)
+        cached = await self.cache.get(cache_key)
         if cached is not None:
             try:
                 candidate = json.loads(cached)
@@ -305,7 +308,7 @@ class PriceService:
                 log.warning("discarding malformed cached global market data")
 
         stale_payload = None
-        stale = await self.redis.get(stale_key)
+        stale = await self.cache.get(stale_key)
         if stale is not None:
             try:
                 candidate = json.loads(stale)
@@ -318,7 +321,7 @@ class PriceService:
 
         payload = None
         try:
-            if await self.redis.exists("cg:rate_limited"):
+            if await self.cache.exists("cg:rate_limited"):
                 raise PriceError("CoinGecko is temporarily rate-limited")
             response = await self._get("/global", {})
             data = response.get("data") or {}
@@ -359,14 +362,14 @@ class PriceService:
             raise PriceError("Global market data is unavailable")
 
         encoded = json.dumps(payload, separators=(",", ":"))
-        await self.redis.set(cache_key, encoded, ex=120 if payload["source"] == "coingecko" else 300)
-        await self.redis.set(stale_key, encoded, ex=3600)
+        await self.cache.set(cache_key, encoded, ex=120 if payload["source"] == "coingecko" else 300)
+        await self.cache.set(stale_key, encoded, ex=3600)
         return payload
 
     async def market_movers(self) -> dict:
         """Return 24h movers from the top 100 assets, with independent provider fallback."""
         cache_key, stale_key = "cg:movers", "cg:movers:stale"
-        cached = await self.redis.get(cache_key)
+        cached = await self.cache.get(cache_key)
         if cached is not None:
             try:
                 payload = json.loads(cached)
@@ -383,7 +386,7 @@ class PriceService:
                 log.warning("discarding malformed cached market movers")
 
         stale_payload = None
-        stale = await self.redis.get(stale_key)
+        stale = await self.cache.get(stale_key)
         if stale is not None:
             try:
                 candidate = json.loads(stale)
@@ -403,7 +406,7 @@ class PriceService:
         rows = None
         source = "coingecko"
         try:
-            if await self.redis.exists("cg:rate_limited"):
+            if await self.cache.exists("cg:rate_limited"):
                 raise PriceError("CoinGecko is temporarily rate-limited")
             rows = await self._get(
                 "/coins/markets",
@@ -454,15 +457,15 @@ class PriceService:
             "universe": "top_100_by_market_cap",
         }
         encoded = json.dumps(payload, separators=(",", ":"))
-        await self.redis.set(cache_key, encoded, ex=180 if source == "coingecko" else 300)
-        await self.redis.set(stale_key, encoded, ex=1800)
+        await self.cache.set(cache_key, encoded, ex=180 if source == "coingecko" else 300)
+        await self.cache.set(stale_key, encoded, ex=1800)
         return payload
 
 
     async def top_coins(self) -> dict:
         """Return the current top 33 crypto assets with short-lived and stale caches."""
         cache_key, stale_key = "cg:top33", "cg:top33:stale"
-        cached = await self.redis.get(cache_key)
+        cached = await self.cache.get(cache_key)
         if cached is not None:
             try:
                 payload = json.loads(cached)
@@ -478,7 +481,7 @@ class PriceService:
                 log.warning("discarding malformed cached top-33 prices")
 
         stale_payload = None
-        stale = await self.redis.get(stale_key)
+        stale = await self.cache.get(stale_key)
         if stale is not None:
             try:
                 candidate = json.loads(stale)
@@ -496,7 +499,7 @@ class PriceService:
         rows = None
         source = "coingecko"
         try:
-            if await self.redis.exists("cg:rate_limited"):
+            if await self.cache.exists("cg:rate_limited"):
                 raise PriceError("CoinGecko is temporarily rate-limited")
             rows = await self._get(
                 "/coins/markets",
@@ -551,18 +554,18 @@ class PriceService:
 
         payload = {"coins": coins, "fetched_at": int(time.time()), "stale": False, "source": source}
         encoded = json.dumps(payload, separators=(",", ":"))
-        await self.redis.set(cache_key, encoded, ex=120 if source == "coingecko" else 300)
-        await self.redis.set(stale_key, encoded, ex=1800)
+        await self.cache.set(cache_key, encoded, ex=120 if source == "coingecko" else 300)
+        await self.cache.set(stale_key, encoded, ex=1800)
         return payload
 
     async def gas_gwei(self) -> float:
-        cached = await self.redis.get("gas:gwei")
+        cached = await self.cache.get("gas:gwei")
         cached_price = _cached_price(cached)
         if cached is not None and cached_price is not None:
             return cached_price
         if cached is not None:
             log.warning("discarding invalid cached Ethereum gas quote")
-            await self.redis.delete("gas:gwei")
+            await self.cache.delete("gas:gwei")
         payload = {"jsonrpc": "2.0", "method": "eth_gasPrice", "params": [], "id": 1}
         try:
             async with self.http.post(settings.eth_rpc_url, json=payload) as r:
@@ -574,5 +577,5 @@ class PriceService:
         except (aiohttp.ClientError, asyncio.TimeoutError, KeyError, TypeError, ValueError) as e:
             metrics.PRICE_ERRORS.inc()
             raise PriceError(f"gas RPC failed: {e}") from e
-        await self.redis.set("gas:gwei", gwei, ex=25)
+        await self.cache.set("gas:gwei", gwei, ex=25)
         return gwei

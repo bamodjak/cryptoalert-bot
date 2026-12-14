@@ -225,10 +225,10 @@ def build_web_app(redis: Redis) -> web.Application:
 FSM_STATE_TTL = timedelta(minutes=30)
 
 POLLING_LOCK_KEY = "bot:telegram-poller"
-POLLING_LOCK_TTL_SECONDS = 45
+POLLING_LOCK_TTL_SECONDS = 300
 POLLING_STARTUP_GRACE_SECONDS = 10
 POLLING_LOCK_RETRY_SECONDS = 1
-POLLING_LOCK_RENEW_SECONDS = 10
+POLLING_LOCK_RENEW_SECONDS = 120  # Redis commands are quota-metered; renew rarely
 POLLING_TIMEOUT_SECONDS = 5
 
 # Set only by SIGINT/SIGTERM. Any other exit of main() is unexpected and the

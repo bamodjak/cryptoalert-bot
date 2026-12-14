@@ -40,23 +40,23 @@ def test_callback_trace_preserves_safe_static_subactions():
     assert safe_callback_action("um:list:free:12") == "um:list"
 
 
-def test_alert_check_lock_skips_when_another_instance_owns_it(monkeypatch):
+def test_alert_check_lock_skips_when_previous_check_running(monkeypatch):
     import asyncio
     from app import worker
 
-    class FakeLock:
-        async def acquire(self, blocking=False):
-            return False
-
-    class FakeRedis:
-        def lock(self, *args, **kwargs):
-            return FakeLock()
-
     async def unexpected_check(*args, **kwargs):
-        raise AssertionError("check_once must not run without the distributed lock")
+        raise AssertionError("check_once must not run while previous check runs")
 
     monkeypatch.setattr(worker, "check_once", unexpected_check)
-    assert asyncio.run(worker._run_check_with_lock(None, None, FakeRedis())) is False
+
+    async def scenario():
+        await worker._check_lock.acquire()
+        try:
+            assert await worker._run_check_with_lock(None, None, None) is False
+        finally:
+            worker._check_lock.release()
+
+    asyncio.run(scenario())
 
 
 def test_alert_check_lock_runs_and_releases(monkeypatch):

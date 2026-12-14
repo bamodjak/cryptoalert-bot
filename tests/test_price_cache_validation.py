@@ -35,11 +35,15 @@ class FakeRedis:
 
 def test_prices_ignores_corrupt_fresh_and_stale_redis_values():
     async def scenario():
-        redis = FakeRedis()
-        service = PriceService(redis, http=None)
+        service = PriceService(None, http=None)
+        for cid, value in [("btc", "nan"), ("eth", "not-a-number"), ("sol", "-1")]:
+            await service.cache.set(f"cg:px:{cid}", value)
+        for cid, value in [("btc", "inf"), ("eth", "0")]:
+            await service.cache.set(f"cg:px:stale:{cid}", value)
+        await service.cache.set("cg:rate_limited", "1")
+        service._paprika_tickers = AsyncMock(return_value=[])
         result = await service.prices(["btc", "eth", "sol"], allow_stale=True)
         assert result == {}
-        assert redis.calls == 2
 
     asyncio.run(scenario())
 
@@ -59,12 +63,12 @@ def test_resolve_discards_malformed_cached_symbol_lookup_and_refetches():
             async def set(self, key, value, **kwargs):
                 self.value = value
 
-        redis = Redis()
-        service = PriceService(redis, http=None)
+        service = PriceService(None, http=None)
+        await service.cache.set("cg:sym:xbt", "{broken")
         service._get = AsyncMock(return_value={"coins": [{"id": "bitcoin", "symbol": "btc", "name": "Bitcoin"}]})
         coin = await service.resolve("xbt")
         assert coin is None
-        assert redis.deleted == ["cg:sym:xbt"]
+        assert await service.cache.get("cg:sym:xbt") == ""
 
     asyncio.run(scenario())
 
@@ -98,12 +102,11 @@ def test_gas_gwei_discards_invalid_cached_value_and_validates_rpc_quote(monkeypa
             def post(self, *args, **kwargs):
                 return Response()
 
-        redis = Redis()
-        service = PriceService(redis, http=Http())
+        service = PriceService(None, http=Http())
+        await service.cache.set("gas:gwei", "nan")
         result = await service.gas_gwei()
         assert result == 1.0
-        assert redis.deleted == ["gas:gwei"]
-        assert redis.saved == 1.0
+        assert await service.cache.get("gas:gwei") == "1.0"
 
     asyncio.run(scenario())
 

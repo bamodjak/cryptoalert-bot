@@ -42,6 +42,7 @@ def test_market_overview_fetches_and_caches_global_metrics():
     async def scenario():
         redis = FakeRedis()
         service = PriceService(redis, http=None)
+        service.cache = redis  # in-memory cache seam
         service._get = AsyncMock(return_value=sample_global_response())
 
         result = await service.market_overview()
@@ -72,6 +73,7 @@ def test_market_overview_uses_fresh_cache_without_provider_call():
         }
         redis = FakeRedis({"cg:global": json.dumps(cached)})
         service = PriceService(redis, http=None)
+        service.cache = redis  # in-memory cache seam
         service._get = AsyncMock()
 
         result = await service.market_overview()
@@ -98,6 +100,7 @@ def test_market_overview_falls_back_to_stale_data_during_rate_limit():
             "cg:global:stale": json.dumps(stale),
         })
         service = PriceService(redis, http=None)
+        service.cache = redis  # in-memory cache seam
         service._get = AsyncMock()
 
         result = await service.market_overview()
@@ -113,6 +116,7 @@ def test_market_overview_raises_when_provider_fails_without_stale_data():
     async def scenario():
         redis = FakeRedis({"cg:rate_limited": "1"})
         service = PriceService(redis, http=None)
+        service.cache = redis  # in-memory cache seam
         service._get = AsyncMock()
 
         with pytest.raises(PriceError):
@@ -159,6 +163,7 @@ def test_market_overview_falls_back_to_coinpaprika_when_coingecko_is_rate_limite
     async def scenario():
         redis = FakeRedis({"cg:rate_limited": "1"})
         service = PriceService(redis, http=None)
+        service.cache = redis  # in-memory cache seam
         service._paprika_json = AsyncMock(return_value={
             "market_cap_usd": 2_800_000_000_000,
             "volume_24h_usd": 120_000_000_000,
@@ -195,6 +200,7 @@ def test_market_movers_coinpaprika_fallback_uses_supported_query_and_normalizes_
             })
         redis = FakeRedis({"cg:rate_limited": "1"})
         service = PriceService(redis, http=None)
+        service.cache = redis  # in-memory cache seam
         service._paprika_json = AsyncMock(return_value=rows)
 
         result = await service.market_movers()
@@ -227,6 +233,7 @@ def test_market_movers_rejects_empty_cached_payload_and_refetches():
             "cg:rate_limited": "1",
         })
         service = PriceService(redis, http=None)
+        service.cache = redis  # in-memory cache seam
         service._paprika_json = AsyncMock(return_value=rows)
 
         result = await service.market_movers()
@@ -246,6 +253,7 @@ def test_market_overview_discards_incomplete_cache_and_uses_provider_fallback():
             "cg:rate_limited": "1",
         })
         service = PriceService(redis, http=None)
+        service.cache = redis  # in-memory cache seam
         service._paprika_json = AsyncMock(return_value={
             "market_cap_usd": 2_800_000_000_000,
             "volume_24h_usd": 120_000_000_000,
@@ -276,6 +284,7 @@ def test_coinpaprika_bulk_tickers_are_shared_in_short_lived_cache():
         }]
         redis = FakeRedis()
         service = PriceService(redis, http=None)
+        service.cache = redis  # in-memory cache seam
         service._paprika_json = AsyncMock(return_value=rows)
 
         first = await service._paprika_tickers()

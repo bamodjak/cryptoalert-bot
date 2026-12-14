@@ -60,6 +60,7 @@ def test_market_movers_selects_top_five_gainers_and_losers_and_caches():
     async def scenario():
         redis = FakeRedis()
         service = PriceService(redis, http=None)
+        service.cache = redis  # in-memory cache seam
         service._get = AsyncMock(return_value=market_rows())
 
         result = await service.market_movers()
@@ -107,6 +108,7 @@ def test_market_movers_uses_fresh_cache_without_provider_call():
         }
         redis = FakeRedis({"cg:movers": json.dumps(cached)})
         service = PriceService(redis, http=None)
+        service.cache = redis  # in-memory cache seam
         service._get = AsyncMock()
 
         assert await service.market_movers() == cached
@@ -135,6 +137,7 @@ def test_market_movers_uses_stale_data_when_rate_limited():
             "cg:movers:stale": json.dumps(stale),
         })
         service = PriceService(redis, http=None)
+        service.cache = redis  # in-memory cache seam
         service._get = AsyncMock()
 
         result = await service.market_movers()
@@ -150,6 +153,7 @@ def test_market_movers_fails_cleanly_without_fresh_or_stale_data():
     async def scenario():
         redis = FakeRedis({"cg:rate_limited": "1"})
         service = PriceService(redis, http=None)
+        service.cache = redis  # in-memory cache seam
         service._get = AsyncMock()
 
         with pytest.raises(PriceError):
@@ -196,6 +200,7 @@ def test_market_movers_falls_back_to_coinpaprika_tickers():
     async def scenario():
         redis = FakeRedis({"cg:rate_limited": "1"})
         service = PriceService(redis, http=None)
+        service.cache = redis  # in-memory cache seam
         service._paprika_json = AsyncMock(return_value=[
             {
                 "id": f"coin-{index}", "name": f"Coin {index}", "symbol": f"C{index}",

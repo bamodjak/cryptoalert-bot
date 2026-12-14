@@ -5,7 +5,6 @@ import time
 from aiogram import Bot
 from aiogram.exceptions import TelegramForbiddenError, TelegramRetryAfter
 from redis.asyncio import Redis
-from redis.exceptions import LockNotOwnedError
 from sqlalchemy import or_, select, update
 
 from . import metrics
@@ -154,57 +153,45 @@ async def check_once(bot: Bot, prices: PriceService, lease_lost: asyncio.Event |
     metrics.LAST_CHECK.set(last_success)
 
 
-async def _renew_worker_lock(lock, stop: asyncio.Event, lease_lost: asyncio.Event) -> None:
-    """Keep the distributed worker lock alive during long alert batches."""
-    while not stop.is_set():
-        try:
-            await asyncio.wait_for(stop.wait(), timeout=30)
-            return
-        except asyncio.TimeoutError:
-            pass
-        try:
-            if not await lock.extend(90, replace_ttl=True):
-                log.warning("alert worker lock could not be renewed")
-                lease_lost.set()
-                return
-        except LockNotOwnedError:
-            log.warning("alert worker lock expired before renewal")
-            lease_lost.set()
-            return
-        except Exception:
-            log.exception("alert worker lock renewal failed")
-            lease_lost.set()
-            return
+# Single-instance host: a local lock prevents overlapping checks without
+# burning quota-metered Redis commands every cycle. The kill switch still
+# lives in Redis (admin toggles must persist), but is read at most once per
+# KILL_CACHE_SECONDS instead of every check, and a Redis blip fails open
+# (alerts keep running) rather than killing the worker.
+_check_lock = asyncio.Lock()
+KILL_CACHE_SECONDS = 300
+_kill_cache: tuple[float, bool] = (float('-inf'), False)
+
+
+async def _killed(redis: Redis) -> bool:
+    global _kill_cache
+    checked_at, killed = _kill_cache
+    if time.monotonic() - checked_at < KILL_CACHE_SECONDS:
+        return killed
+    try:
+        killed = bool(await redis.exists(KILL_KEY))
+    except Exception:
+        log.warning("kill-switch check failed; assuming not killed")
+        killed = False
+    _kill_cache = (time.monotonic(), killed)
+    return killed
 
 
 async def _run_check_with_lock(bot: Bot, prices: PriceService, redis: Redis) -> bool:
-    """Ensure only one overlapping deployment/instance sends alerts at a time."""
-    lock = redis.lock("bot:alert-worker:check", timeout=90, blocking=False)
-    if not await lock.acquire(blocking=False):
-        log.debug("skipping alert check; another instance owns the worker lock")
+    """Run one alert check; skip if a previous check is still running."""
+    if _check_lock.locked():
+        log.debug("skipping alert check; previous check still running")
         return False
-
-    stop_renewal = asyncio.Event()
-    lease_lost = asyncio.Event()
-    renewal_task = asyncio.create_task(_renew_worker_lock(lock, stop_renewal, lease_lost))
-    try:
-        await check_once(bot, prices, lease_lost=lease_lost)
-        return True
-    finally:
-        stop_renewal.set()
-        renewal_task.cancel()
-        await asyncio.gather(renewal_task, return_exceptions=True)
-        try:
-            await lock.release()
-        except LockNotOwnedError:
-            log.warning("alert worker lock was no longer owned at release")
+    async with _check_lock:
+        await check_once(bot, prices)
+    return True
 
 
 async def alert_loop(bot: Bot, prices: PriceService, redis: Redis, stop: asyncio.Event) -> None:
     log.info("alert worker started, every %ss", settings.check_interval)
     while not stop.is_set():
         try:
-            if not await redis.exists(KILL_KEY):
+            if not await _killed(redis):
                 await _run_check_with_lock(bot, prices, redis)
         except PriceError as e:
             log.warning("price source error: %s", e)
