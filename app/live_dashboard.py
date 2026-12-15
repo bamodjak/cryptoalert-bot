@@ -38,6 +38,19 @@ PAIR_TO_COIN = {pair.upper(): (coin_id, symbol, name) for coin_id, symbol, name,
 DASHBOARDS_KEY = "live:dashboards"
 DASHBOARD_REFRESH_SECONDS = 10
 PRICE_TTL_SECONDS = 30
+# Redis commands are quota-metered (Upstash free tier): the dashboard loop
+# must not HGETALL the registry on every 10s tick (8,640 commands/day).
+# Cache the registry in memory, reload rarely, and let the /live handlers
+# invalidate the cache so new/closed dashboards still appear next tick.
+DASHBOARD_REGISTRY_RELOAD_SECONDS = 900
+_registry_cache: dict = {}
+_registry_loaded_at = float("-inf")
+_registry_dirty = True
+
+
+def _invalidate_dashboard_registry() -> None:
+    global _registry_dirty
+    _registry_dirty = True
 
 # High-frequency market ticks stay in process memory. Writing every trade to
 # Redis exhausted the free request quota and made unrelated bot features fail.
@@ -140,10 +153,12 @@ async def cmd_live(message: Message, session: AsyncSession, redis: Redis, prices
             existing["last_text"] = None
             LAST_RENDERED_TEXT.pop(str(user.id), None)
             await redis.hset(DASHBOARDS_KEY, str(user.id), json.dumps(existing))
+            _invalidate_dashboard_registry()
             await message.answer(tr(user.language, "live_started_hint"))
             return
         except Exception:
             await redis.hdel(DASHBOARDS_KEY, str(user.id))
+            _invalidate_dashboard_registry()
     # Provider-cache timestamps are unknown; show seeded quotes as stale until the
     # WebSocket supplies a timestamped trade.
     try:
@@ -163,6 +178,7 @@ async def cmd_live(message: Message, session: AsyncSession, redis: Redis, prices
     }
     LAST_RENDERED_TEXT[str(user.id)] = text
     await redis.hset(DASHBOARDS_KEY, str(user.id), json.dumps(record))
+    _invalidate_dashboard_registry()
     await message.answer(tr(user.language, "live_started_hint"))
 
 
@@ -207,6 +223,7 @@ async def cb_live(callback: CallbackQuery, redis: Redis, session: AsyncSession, 
         }
         LAST_RENDERED_TEXT[str(user.id)] = body
         await redis.hset(DASHBOARDS_KEY, str(user.id), json.dumps(record))
+        _invalidate_dashboard_registry()
         await callback.answer(tr(user.language, "live_started_hint"))
         return
 
@@ -228,6 +245,7 @@ async def cb_live(callback: CallbackQuery, redis: Redis, session: AsyncSession, 
         return
     if not user.is_premium or user.suspended:
         await redis.hdel(DASHBOARDS_KEY, str(user.id))
+        _invalidate_dashboard_registry()
         LAST_RENDERED_TEXT.pop(str(user.id), None)
         await callback.answer(tr(user.language, "live_premium_only"), show_alert=True)
         try:
@@ -240,6 +258,7 @@ async def cb_live(callback: CallbackQuery, redis: Redis, session: AsyncSession, 
         return
     if action == "close":
         await redis.hdel(DASHBOARDS_KEY, str(user.id))
+        _invalidate_dashboard_registry()
         LAST_RENDERED_TEXT.pop(str(user.id), None)
         await callback.answer()
         try:
@@ -301,10 +320,15 @@ async def live_market_stream(redis: Redis, http: aiohttp.ClientSession, stop: as
 
 async def live_dashboard_loop(bot: Bot, redis: Redis, stop: asyncio.Event) -> None:
     """Coalesce streaming ticks into edits of each Premium user's existing message."""
+    global _registry_cache, _registry_loaded_at, _registry_dirty
     log.info("live dashboard updater started")
     while not stop.is_set():
         try:
-            dashboards = await redis.hgetall(DASHBOARDS_KEY)
+            if _registry_dirty or time.monotonic() - _registry_loaded_at >= DASHBOARD_REGISTRY_RELOAD_SECONDS:
+                _registry_cache = await redis.hgetall(DASHBOARDS_KEY)
+                _registry_loaded_at = time.monotonic()
+                _registry_dirty = False
+            dashboards = _registry_cache
             if dashboards:
                 ids = [int(value) for value in dashboards if value.isdigit()]
                 async with Session() as session:
@@ -324,6 +348,7 @@ async def live_dashboard_loop(bot: Bot, redis: Redis, stop: asyncio.Event) -> No
                         user = by_id.get(user_id)
                         if user is None or user.suspended or not user.is_premium:
                             await redis.hdel(DASHBOARDS_KEY, user_key)
+                            _invalidate_dashboard_registry()
                             LAST_RENDERED_TEXT.pop(user_key, None)
                             if user is not None:
                                 try:
@@ -356,12 +381,14 @@ async def live_dashboard_loop(bot: Bot, redis: Redis, stop: asyncio.Event) -> No
                                 # edit it. Remove the dead registration so /live can create
                                 # a fresh dashboard instead of retrying this message forever.
                                 await redis.hdel(DASHBOARDS_KEY, user_key)
+                                _invalidate_dashboard_registry()
                                 LAST_RENDERED_TEXT.pop(user_key, None)
                                 log.info("removed stale live dashboard registration")
                             else:
                                 log.warning("live dashboard edit rejected: %s", exc)
                         except TelegramForbiddenError:
                             await redis.hdel(DASHBOARDS_KEY, user_key)
+                            _invalidate_dashboard_registry()
                             LAST_RENDERED_TEXT.pop(user_key, None)
                         except TelegramRetryAfter as exc:
                             await asyncio.sleep(min(float(exc.retry_after), 3.0))
@@ -382,8 +409,9 @@ async def live_dashboard_loop(bot: Bot, redis: Redis, stop: asyncio.Event) -> No
     log.info("live dashboard updater stopped")
 
 LIVE_RUNTIME_LOCK_KEY = "live:runtime"
-LIVE_RUNTIME_LOCK_TTL = 90
-LIVE_RUNTIME_RENEW_SECONDS = 20
+# Quota-metered Redis: renew rarely (was 20s = 4,320 commands/day).
+LIVE_RUNTIME_LOCK_TTL = 540
+LIVE_RUNTIME_RENEW_SECONDS = 180
 
 
 async def _renew_live_runtime_lease(lock, stop: asyncio.Event, lost: asyncio.Event) -> None:
@@ -415,7 +443,7 @@ async def live_runtime_loop(bot: Bot, redis: Redis, http: aiohttp.ClientSession,
             acquired = False
         if not acquired:
             try:
-                await asyncio.wait_for(stop.wait(), timeout=5)
+                await asyncio.wait_for(stop.wait(), timeout=30)
             except asyncio.TimeoutError:
                 pass
             continue

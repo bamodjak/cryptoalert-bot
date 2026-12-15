@@ -126,7 +126,8 @@ def register_routers(dp: Dispatcher) -> None:
 def build_web_app(redis: Redis) -> web.Application:
     async def health(_: web.Request) -> web.Response:
         try:
-            await redis.ping()
+            # No Redis PING here: /health is probed every few minutes and
+            # every Redis command counts against the Upstash quota.
             async with Session() as s:
                 await s.execute(text("SELECT 1"))
         except Exception:
@@ -225,10 +226,10 @@ def build_web_app(redis: Redis) -> web.Application:
 FSM_STATE_TTL = timedelta(minutes=30)
 
 POLLING_LOCK_KEY = "bot:telegram-poller"
-POLLING_LOCK_TTL_SECONDS = 300
+POLLING_LOCK_TTL_SECONDS = 450
 POLLING_STARTUP_GRACE_SECONDS = 10
 POLLING_LOCK_RETRY_SECONDS = 1
-POLLING_LOCK_RENEW_SECONDS = 120  # Redis commands are quota-metered; renew rarely
+POLLING_LOCK_RENEW_SECONDS = 180  # Redis commands are quota-metered; renew rarely
 POLLING_TIMEOUT_SECONDS = 5
 
 # Set only by SIGINT/SIGTERM. Any other exit of main() is unexpected and the

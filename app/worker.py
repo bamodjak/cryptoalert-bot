@@ -159,7 +159,7 @@ async def check_once(bot: Bot, prices: PriceService, lease_lost: asyncio.Event |
 # KILL_CACHE_SECONDS instead of every check, and a Redis blip fails open
 # (alerts keep running) rather than killing the worker.
 _check_lock = asyncio.Lock()
-KILL_CACHE_SECONDS = 300
+KILL_CACHE_SECONDS = 900
 _kill_cache: tuple[float, bool] = (float('-inf'), False)
 
 
