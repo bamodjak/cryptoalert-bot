@@ -1,5 +1,7 @@
 # Orbsat Crypto Alerts — Telegram Bot
 
+> More from the same workshop: [Orb IPK Library](https://ckorb.com) — a hand-checked library of 117 homebrew IPK apps for LG webOS TVs, with rooting and Developer Mode guides.
+
 **Crypto price alerts in a few taps.** People choose a coin, choose whether it should rise or fall, and select a target offset with inline buttons. No command syntax to memorize; commands remain available for power users.
 
 **User experience**
@@ -151,3 +153,4 @@ Operational visibility includes Prometheus counters and gauges for alert deliver
 ## Custom alert target input routing
 
 Custom exact-price and percentage targets are handled by the alert FSM in `app/alert_handlers.py`. The admin Premium-offer text handler runs earlier in the dispatcher; when no Premium offer edit is active it must raise aiogram's `SkipHandler`, allowing the same text update to reach the user's active alert-input state. Returning normally would consume numeric target messages for administrators and make custom alert entry appear unresponsive. A regression test in `tests/test_admin_handler_routing.py` protects this routing behavior.
+> More from the same workshop: [Orb IPK Library](https://ckorb.com) — a hand-checked library of 117 homebrew IPK apps for LG webOS TVs, with 
